@@ -65,7 +65,7 @@ class Settings(BaseSettings):
     port: int = 9000
 
     # CORS
-    cors_origins: list[str] = ["http://localhost:3000", "http://localhost:5173"]
+    cors_origins: list[str] = ["http://localhost:3001", "http://localhost:5173"]
 
     # Budget defaults
     default_token_budget: int = 100_000

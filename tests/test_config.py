@@ -45,7 +45,7 @@ class TestSettings:
 
     def test_cors_origins_default(self) -> None:
         settings = get_settings()
-        assert "http://localhost:3000" in settings.cors_origins
+        assert "http://localhost:3001" in settings.cors_origins
         assert "http://localhost:5173" in settings.cors_origins
 
     def test_database_url_default(self) -> None:
