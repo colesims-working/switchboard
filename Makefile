@@ -1,4 +1,4 @@
-.PHONY: dev-backend dev-frontend dev test lint migrate reset-db backup-db record-trace
+.PHONY: dev-backend dev-frontend dev test lint lint-backend lint-frontend migrate reset-db backup-db record-trace
 
 dev-backend:
 	uv run uvicorn backend.main:app --reload --port 9000
@@ -12,10 +12,15 @@ dev:
 test:
 	uv run pytest -x -q
 
-lint:
+lint: lint-backend lint-frontend
+
+lint-backend:
 	uv run ruff check backend tests
 	uv run ruff format --check backend tests
 	uv run pyright
+
+lint-frontend:
+	cd frontend && npm run lint
 
 migrate:
 	uv run alembic upgrade head

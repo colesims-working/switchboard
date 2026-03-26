@@ -6,7 +6,13 @@
       "Bash(make lint:*)",
       "Bash(where make:*)",
       "Bash(make test:*)",
-      "Bash(ls:*)"
+      "Bash(ls:*)",
+      "Bash(npm create:*)",
+      "Bash(npm install:*)",
+      "Bash(npx eslint:*)",
+      "Bash(npx prettier:*)",
+      "Bash(npm run:*)",
+      "Bash(make migrate:*)"
     ]
   }
 }
