@@ -4,7 +4,9 @@
       "Bash(uv sync:*)",
       "Bash(uv run:*)",
       "Bash(make lint:*)",
-      "Bash(where make:*)"
+      "Bash(where make:*)",
+      "Bash(make test:*)",
+      "Bash(ls:*)"
     ]
   }
 }

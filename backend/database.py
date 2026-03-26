@@ -19,6 +19,9 @@ def _resolve_db_path(database_url: str) -> str:
     prefix = "sqlite+aiosqlite:///"
     if database_url.startswith(prefix):
         return database_url[len(prefix) :]
+    # Handle "sqlite+aiosqlite://:memory:" or bare ":memory:"
+    if ":memory:" in database_url:
+        return ":memory:"
     return database_url
 
 
