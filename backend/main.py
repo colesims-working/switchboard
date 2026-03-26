@@ -9,12 +9,13 @@ from contextlib import asynccontextmanager
 from typing import Any
 
 import structlog
-from fastapi import FastAPI, Request, Response
+from fastapi import FastAPI, Request, Response, WebSocket
 from fastapi.middleware.cors import CORSMiddleware
 
 from backend.config import get_settings
 from backend.database import check_db, init_db
 from backend.logging import setup_logging
+from backend.sandbox.events import event_queues, websocket_handler
 from backend.sandbox.orchestrator import metrics, registry
 
 log = structlog.get_logger()
@@ -32,10 +33,13 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     _start_time = time.time()
     log.info("app_started", port=settings.port, demo_mode=settings.demo_mode, test_mode=settings.test_mode)
     yield
-    # Graceful shutdown: cancel active LLM tasks
+    # Graceful shutdown: cancel active LLM tasks, close WebSocket connections
     cancelled = registry.cancel_all()
     if cancelled:
         log.info("shutdown_cancelled_sessions", count=cancelled)
+    ws_closed = event_queues.close_everything()
+    if ws_closed:
+        log.info("shutdown_closed_ws", count=ws_closed)
     log.info("app_shutdown")
 
 
@@ -78,6 +82,11 @@ from backend.sandbox.routes import router as sandbox_router  # noqa: E402
 app.include_router(endpoints_router, prefix="/api/v1")
 app.include_router(agents_router, prefix="/api/v1")
 app.include_router(sandbox_router, prefix="/api/v1")
+
+
+@app.websocket("/api/v1/sandbox/{session_id}/events")
+async def sandbox_events(websocket: WebSocket, session_id: str) -> None:
+    await websocket_handler(websocket, session_id)
 
 
 @app.get("/api/v1/health")

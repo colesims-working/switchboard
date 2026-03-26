@@ -24,6 +24,7 @@ from backend.repository import (
     MessageRepository,
     SessionRepository,
 )
+from backend.sandbox.events import EventCallback, event_queues
 from backend.sandbox.orchestrator import (
     BudgetCounter,
     TurnContext,
@@ -425,14 +426,20 @@ async def send_prompt(session_id: str, body: PromptRequest) -> dict[str, Any]:
 
     # Execute based on mode
     provider = get_provider(test_mode=settings.test_mode)
+    callback = EventCallback(session_id) if event_queues.has_listeners(session_id) else None
     ctx = TurnContext(
         session_id=session_id,
         mode=mode,
         agents=agents,
         budget=budget,
         provider=provider,
+        callback=callback,
     )
     registry.register(session_id, ctx)
+
+    # Emit message.sent event
+    if callback:
+        callback.emit_message_sent("user", target_agent["name"], body.content, request_id)
 
     try:
         if mode == "manual":
@@ -483,10 +490,12 @@ async def _run_manual_turn(
         {"role": "user", "content": user_content},
     ]
 
+    cb = ctx.callback if isinstance(ctx.callback, EventCallback) else None
+
     if not ctx.budget.can_call(agent.get("max_tokens", 4096)):
         return {"status": "budget_exceeded", "tokens_used": ctx.budget.used}
 
-    runner = AgentRunner(provider=ctx.provider)  # type: ignore[arg-type]
+    runner = AgentRunner(provider=ctx.provider, callback=ctx.callback)  # type: ignore[arg-type]
     try:
         result = await runner.run(
             agent=agent,
@@ -499,6 +508,8 @@ async def _run_manual_turn(
     except AgentRunError as exc:
         await _record_error_message(session_id, agent["name"], str(exc), request_id)
         metrics.record_error(type(exc).__name__)
+        if cb:
+            cb.emit_agent_failed(agent["name"], str(exc), request_id)
         return {"status": "error", "error": str(exc)}
 
     ctx.budget.record(result.tokens_in, result.tokens_out)
@@ -506,6 +517,19 @@ async def _run_manual_turn(
     # Persist agent response
     await _record_agent_message(session_id, agent["name"], result, request_id)
     metrics.record_message(result.tokens_in, result.tokens_out, result.latency_ms)
+
+    # Emit events
+    if cb:
+        cb.emit_stream_done(agent["name"], request_id)
+        cb.emit_message_received(
+            agent["name"],
+            "user",
+            result.response,
+            request_id,
+            result.latency_ms,
+            result.tokens_in,
+            result.tokens_out,
+        )
 
     response = {
         "status": "ok",
@@ -519,9 +543,15 @@ async def _run_manual_turn(
 
     if ctx.budget.is_warning():
         response["budget_warning"] = True
+        if cb:
+            cb.emit_budget_warning(ctx.budget.used, ctx.budget.budget)
     if ctx.budget.is_exceeded():
         response["budget_reached"] = True
+        if cb:
+            cb.emit_budget_reached(ctx.budget.used, ctx.budget.budget)
         await _pause_session(session_id, "budget_reached")
+        if cb:
+            cb.emit_session_paused("budget_reached")
 
     return response
 
@@ -541,6 +571,7 @@ async def _run_auto_alternate(
 
     agent_a, agent_b = agents[0], agents[1]
     provider = ctx.provider
+    cb = ctx.callback if isinstance(ctx.callback, EventCallback) else None
     results_list: list[dict[str, Any]] = []
 
     # Start with the message history from DB
@@ -558,6 +589,9 @@ async def _run_auto_alternate(
         if not ctx.budget.can_call(current_agent.get("max_tokens", 4096)):
             break
 
+        if cb:
+            cb.emit_alternate_turn(round_num, max_rounds, current_agent["name"], next_agent["name"])
+
         system_prompt = _build_effective_system_prompt(current_agent, current_agent.get("capabilities", []))
         messages = build_auto_alternate_messages(
             current_agent["name"],
@@ -567,7 +601,7 @@ async def _run_auto_alternate(
         )
 
         turn_request_id = f"req_{uuid.uuid4().hex[:8]}"
-        runner = AgentRunner(provider=provider)  # type: ignore[arg-type]
+        runner = AgentRunner(provider=provider, callback=ctx.callback)  # type: ignore[arg-type]
 
         try:
             result = await runner.run(
@@ -581,11 +615,26 @@ async def _run_auto_alternate(
         except AgentRunError as exc:
             await _record_error_message(session_id, current_agent["name"], str(exc), turn_request_id)
             metrics.record_error(type(exc).__name__)
+            if cb:
+                cb.emit_agent_failed(current_agent["name"], str(exc), turn_request_id)
+                cb.emit_session_paused("error")
             break
 
         ctx.budget.record(result.tokens_in, result.tokens_out)
         await _record_agent_message(session_id, current_agent["name"], result, turn_request_id)
         metrics.record_message(result.tokens_in, result.tokens_out, result.latency_ms)
+
+        if cb:
+            cb.emit_stream_done(current_agent["name"], turn_request_id)
+            cb.emit_message_received(
+                current_agent["name"],
+                next_agent["name"],
+                result.response,
+                turn_request_id,
+                result.latency_ms,
+                result.tokens_in,
+                result.tokens_out,
+            )
 
         all_messages.append(
             {
@@ -611,6 +660,9 @@ async def _run_auto_alternate(
         current_agent, next_agent = next_agent, current_agent
 
         if ctx.budget.is_exceeded():
+            if cb:
+                cb.emit_budget_reached(ctx.budget.used, ctx.budget.budget)
+                cb.emit_session_paused("budget_reached")
             await _pause_session(session_id, "budget_reached")
             break
 
@@ -638,6 +690,7 @@ async def _run_spontaneous(
         raise HTTPException(status_code=400, detail="Spontaneous mode requires at least 2 agents")
 
     provider = ctx.provider
+    cb = ctx.callback if isinstance(ctx.callback, EventCallback) else None
     agent_names = [a["name"] for a in agents]
     agent_map = {a["name"]: a for a in agents}
     results_list: list[dict[str, Any]] = []
@@ -677,7 +730,7 @@ async def _run_spontaneous(
                 messages.append({"role": "user", "content": f"[{from_agent}]: {content}"})
 
         turn_request_id = f"req_{uuid.uuid4().hex[:8]}"
-        runner = AgentRunner(provider=provider)  # type: ignore[arg-type]
+        runner = AgentRunner(provider=provider, callback=ctx.callback)  # type: ignore[arg-type]
 
         try:
             result = await runner.run(
@@ -691,11 +744,26 @@ async def _run_spontaneous(
         except AgentRunError as exc:
             await _record_error_message(session_id, current_agent["name"], str(exc), turn_request_id)
             metrics.record_error(type(exc).__name__)
+            if cb:
+                cb.emit_agent_failed(current_agent["name"], str(exc), turn_request_id)
+                cb.emit_session_paused("error")
             break
 
         ctx.budget.record(result.tokens_in, result.tokens_out)
         await _record_agent_message(session_id, current_agent["name"], result, turn_request_id)
         metrics.record_message(result.tokens_in, result.tokens_out, result.latency_ms)
+
+        if cb:
+            cb.emit_stream_done(current_agent["name"], turn_request_id)
+            cb.emit_message_received(
+                current_agent["name"],
+                "room",
+                result.response,
+                turn_request_id,
+                result.latency_ms,
+                result.tokens_in,
+                result.tokens_out,
+            )
 
         all_messages.append(
             {
@@ -713,6 +781,9 @@ async def _run_spontaneous(
             provider, agent_names, all_messages, message_counts, first_api_key, last_speaker
         )
 
+        if cb:
+            cb.emit_spontaneous_next(selected_name, method, turn, max_turns)
+
         results_list.append(
             {
                 "turn": turn,
@@ -729,6 +800,9 @@ async def _run_spontaneous(
         current_agent = agent_map.get(selected_name, agents[0])
 
         if ctx.budget.is_exceeded():
+            if cb:
+                cb.emit_budget_reached(ctx.budget.used, ctx.budget.budget)
+                cb.emit_session_paused("budget_reached")
             await _pause_session(session_id, "budget_reached")
             break
 
