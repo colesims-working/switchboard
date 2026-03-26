@@ -6,6 +6,7 @@ import time
 import uuid
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
+from typing import Any
 
 import structlog
 from fastapi import FastAPI, Request, Response
@@ -14,6 +15,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from backend.config import get_settings
 from backend.database import check_db, init_db
 from backend.logging import setup_logging
+from backend.sandbox.orchestrator import metrics, registry
 
 log = structlog.get_logger()
 
@@ -30,6 +32,10 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     _start_time = time.time()
     log.info("app_started", port=settings.port, demo_mode=settings.demo_mode, test_mode=settings.test_mode)
     yield
+    # Graceful shutdown: cancel active LLM tasks
+    cancelled = registry.cancel_all()
+    if cancelled:
+        log.info("shutdown_cancelled_sessions", count=cancelled)
     log.info("app_shutdown")
 
 
@@ -67,9 +73,11 @@ async def request_id_middleware(request: Request, call_next: object) -> Response
 
 from backend.agents.routes import router as agents_router  # noqa: E402
 from backend.endpoints.routes import router as endpoints_router  # noqa: E402
+from backend.sandbox.routes import router as sandbox_router  # noqa: E402
 
 app.include_router(endpoints_router, prefix="/api/v1")
 app.include_router(agents_router, prefix="/api/v1")
+app.include_router(sandbox_router, prefix="/api/v1")
 
 
 @app.get("/api/v1/health")
@@ -80,4 +88,20 @@ async def health() -> dict[str, object]:
         "status": "ok" if db_ok else "degraded",
         "db": "connected" if db_ok else "disconnected",
         "uptime_s": round(uptime, 1),
+    }
+
+
+@app.get("/api/v1/metrics")
+async def get_metrics() -> dict[str, Any]:
+    return metrics.to_dict()
+
+
+@app.get("/api/v1/features")
+async def get_features() -> dict[str, bool]:
+    settings = get_settings()
+    return {
+        "enable_spontaneous": settings.features.enable_spontaneous,
+        "enable_auto_mode": settings.features.enable_auto_mode,
+        "enable_council_mode": settings.features.enable_council_mode,
+        "enable_teams": settings.features.enable_teams,
     }
